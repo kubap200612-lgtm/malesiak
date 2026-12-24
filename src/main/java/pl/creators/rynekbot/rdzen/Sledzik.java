@@ -82,16 +82,17 @@ public final class Sledzik {
 	}
 
 	/**
-	 * @param pelny true tylko wtedy, gdy przeczytano wszystkie strony - tylko wtedy brak oferty coś znaczy
-	 * @return ile ofert było nowych
+	 * @param doCeny oferty tańsze niż ta kwota (za całość) na pewno zostały przeczytane, więc ich brak coś znaczy;
+	 *               0 = nic nie wiadomo, nieskończoność = przeczytano wszystkie strony
+	 * @return nowe oferty
 	 */
-	public int skan(Przedmiot p, List<Oferta> widziane, long teraz, boolean pelny, String zrodlo) {
+	public List<Oferta> skan(Przedmiot p, List<Oferta> widziane, long teraz, double doCeny, String zrodlo) {
 		List<Stan> znane = aktywne.computeIfAbsent(p.klucz, k -> new ArrayList<>());
 		Map<String, List<Stan>> grupy = new HashMap<>();
 		for (Stan s : znane) grupy.computeIfAbsent(s.o.grupa(), k -> new ArrayList<>()).add(s);
 		Map<String, List<Oferta>> teSame = new LinkedHashMap<>();
 		for (Oferta o : widziane) teSame.computeIfAbsent(o.grupa(), k -> new ArrayList<>()).add(o);
-		int nowe = 0;
+		List<Oferta> nowe = new ArrayList<>();
 		for (Map.Entry<String, List<Oferta>> e : teSame.entrySet()) {
 			List<Oferta> oferty = e.getValue();
 			List<Stan> g = grupy.getOrDefault(e.getKey(), new ArrayList<>());
@@ -101,12 +102,12 @@ public final class Sledzik {
 			oferty.sort(Comparator.comparingLong(Oferta::wystawiono));
 			for (Oferta o : oferty) {
 				znane.add(new Stan(o, teraz));
-				nowe++;
+				nowe.add(o);
 				zapiszNowa(p, o, teraz, zrodlo);
 			}
 		}
-		nowych += nowe;
-		if (pelny) znikniecia(p, znane, teraz);
+		nowych += nowe.size();
+		if (doCeny > 0) znikniecia(p, znane, teraz, doCeny);
 		return nowe;
 	}
 
@@ -137,24 +138,51 @@ public final class Sledzik {
 		}
 	}
 
-	/** Oferta musi zniknąć w dwóch pełnych skanach z rzędu. */
-	private void znikniecia(Przedmiot p, List<Stan> znane, long teraz) {
+	/** Oferta musi zniknąć w dwóch skanach z rzędu. */
+	private void znikniecia(Przedmiot p, List<Stan> znane, long teraz, double doCeny) {
 		List<Stan> zniknely = new ArrayList<>();
 		for (Stan s : znane) {
-			if (s.ostatni == teraz) continue;
+			if (s.ostatni == teraz || s.o.cena() >= doCeny) continue;
 			if (s.brakOd == 0) s.brakOd = teraz;
 			else zniknely.add(s);
 		}
-		for (Stan s : zniknely) {
-			dziennik.linia("ZNIKLA", teraz, p, "nick=" + s.o.nick(), "ilosc=" + s.o.ilosc(), "cena=" + Tekst.liczba(s.o.cena()),
-					"szt=" + Tekst.liczba(s.o.zaSztuke()), "wystawiono=" + dziennik.czas(s.o.wystawiono()),
-					s.dokladnie == 0 ? "najpozniej=" + dziennik.czas(s.najpozniej) : "", "pierwszy=" + dziennik.czas(s.pierwszy), "ostatni=" + dziennik.czas(s.ostatni),
-					"brak=" + dziennik.czas(s.brakOd), "skanow=" + s.skanow, "typ=" + typ(s, znane),
-					reszta(s.o)[0], reszta(s.o)[1], reszta(s.o)[2]);
-			znikniec++;
-			p.zniklo++;
-		}
+		for (Stan s : zniknely) zapiszZnikla(p, s, znane, teraz, "");
 		znane.removeAll(zniknely);
+	}
+
+	/**
+	 * Oferta zniknęła z listy najnowszych, choć starsze od niej nadal tam są. Czas życia znamy wtedy co do sekundy.
+	 */
+	public boolean znikla(Przedmiot p, Oferta o, long brakOd, long teraz) {
+		List<Stan> znane = aktywne.getOrDefault(p.klucz, List.of());
+		Stan naj = null;
+		for (Stan s : znane) if (s.o.grupa().equals(o.grupa()) && (naj == null || s.start() > naj.start())) naj = s;
+		if (naj == null) return false;
+		naj.brakOd = brakOd;
+		zapiszZnikla(p, naj, znane, teraz, "skan=najnowsze");
+		znane.remove(naj);
+		return true;
+	}
+
+	/** Typowa cena za sztukę: środkowa z trzech najtańszych ofert różnych graczy. 0, gdy ofert jest za mało. */
+	public double cenaRynkowa(Przedmiot p, Oferta bez) {
+		Map<String, Double> naGracza = new HashMap<>();
+		for (Stan s : aktywne.getOrDefault(p.klucz, List.of())) {
+			if (s.o == bez || s.o.swoja() || s.brakOd > 0) continue;
+			naGracza.merge(s.o.nick(), s.o.zaSztuke(), Math::min);
+		}
+		if (naGracza.size() < 4) return 0;
+		return naGracza.values().stream().sorted().skip(1).findFirst().orElse(0.0);
+	}
+
+	private void zapiszZnikla(Przedmiot p, Stan s, List<Stan> znane, long teraz, String skan) {
+		dziennik.linia("ZNIKLA", teraz, p, "nick=" + s.o.nick(), "ilosc=" + s.o.ilosc(), "cena=" + Tekst.liczba(s.o.cena()),
+				"szt=" + Tekst.liczba(s.o.zaSztuke()), "wystawiono=" + dziennik.czas(s.o.wystawiono()),
+				s.dokladnie == 0 ? "najpozniej=" + dziennik.czas(s.najpozniej) : "", "pierwszy=" + dziennik.czas(s.pierwszy), "ostatni=" + dziennik.czas(s.ostatni),
+				"brak=" + dziennik.czas(s.brakOd), "skanow=" + s.skanow, "typ=" + typ(s, znane),
+				reszta(s.o)[0], reszta(s.o)[1], reszta(s.o)[2], skan);
+		znikniec++;
+		p.zniklo++;
 	}
 
 	private static String typ(Stan x, List<Stan> znane) {
@@ -175,7 +203,7 @@ public final class Sledzik {
 	private void zapiszNowa(Przedmiot p, Oferta o, long teraz, String zrodlo) {
 		dziennik.linia("NOWA", teraz, p, "nick=" + o.nick(), "ilosc=" + o.ilosc(), "cena=" + Tekst.liczba(o.cena()),
 				"szt=" + Tekst.liczba(o.zaSztuke()), "wystawiono=" + dziennik.czas(o.wystawiono()), o.wzgledny() ? "reszta=" + o.reszta() / 1000 : "",
-				reszta(o)[0], reszta(o)[1], reszta(o)[2], zrodlo.equals("szybki") ? "skan=szybki" : "");
+				reszta(o)[0], reszta(o)[1], reszta(o)[2], zrodlo.isEmpty() ? "" : "skan=" + zrodlo);
 	}
 
 	/** Pola zapisywane tylko wtedy, gdy coś wnoszą - plik jest dzięki temu mniejszy. */
@@ -214,10 +242,11 @@ public final class Sledzik {
 		}
 		long kiedy = dziennik.zCzasu(c[1]);
 		if (skan) {
-			if (!"tak".equals(pola.get("pelny"))) return;
+			String pelny = pola.getOrDefault("pelny", "nie");
+			double doCeny = pelny.equals("tak") ? Double.POSITIVE_INFINITY : Double.parseDouble(pola.getOrDefault("do", "0"));
 			for (String k : pola.getOrDefault("przedmioty", "").split(",")) {
 				for (Stan s : aktywne.getOrDefault(k.split(":")[0], List.of())) {
-					if (s.ostatni == kiedy) continue;
+					if (s.ostatni == kiedy || s.o.cena() >= doCeny) continue;
 					s.ostatni = kiedy;
 					s.skanow++;
 				}

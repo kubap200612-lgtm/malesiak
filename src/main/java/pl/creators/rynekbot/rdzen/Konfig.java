@@ -12,15 +12,17 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class Konfig {
-	private static final int WERSJA = 2;
+	private static final int WERSJA = 3;
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 
 	public List<Przedmiot> przedmioty = new ArrayList<>();
 	public int wersja = WERSJA;
-	/** Co ile minut sprawdzać wszystkie przedmioty. */
+	/** Co ile minut sprawdzać najtańsze oferty każdego przedmiotu. */
 	public int cyklMinuty = 2;
-	public int szybkiSkanSekundy = 30;
-	public boolean szybkiSkan = true;
+	/** Co ile minut czytać wszystkie strony, do liczenia popytu. */
+	public int caloscMinuty = 15;
+	/** Czy przez resztę czasu pilnować najnowszych ofert. */
+	public boolean najnowsze = true;
 	/** Przerwa między stronami w ms albo Tempo.AUTO. */
 	public int tempo = Tempo.AUTO;
 	public int maksStron = 200;
@@ -42,7 +44,7 @@ public final class Konfig {
 					k.wersja = WERSJA;
 					k.tempo = Math.max(Tempo.AUTO, k.tempo);
 					k.cyklMinuty = Math.max(1, k.cyklMinuty);
-					k.szybkiSkanSekundy = Math.max(5, k.szybkiSkanSekundy);
+					k.caloscMinuty = Math.max(k.cyklMinuty, k.caloscMinuty);
 					return k;
 				}
 			} catch (IOException | RuntimeException e) {

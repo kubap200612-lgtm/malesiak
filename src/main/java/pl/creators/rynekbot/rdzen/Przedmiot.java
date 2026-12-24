@@ -39,7 +39,10 @@ public final class Przedmiot {
 	/** Wyszukiwarka znalazła oferty, których filtr nie pokazuje. */
 	transient boolean bezFiltra;
 	public transient long ostatniSkan;
+	/** Liczba ofert z ostatniego odczytu wszystkich stron; -1 = jeszcze nie było. */
 	public transient int widocznych = -1;
+	/** Największy widziany pakiet. */
+	transient int maksIlosc = 1;
 	public transient int zniklo;
 	public transient double najtaniejZaSztuke;
 

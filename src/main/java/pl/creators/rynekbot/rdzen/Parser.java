@@ -42,8 +42,8 @@ public final class Parser {
 		double zwykla = -1;
 		double zaSztuke = -1;
 		double zWaluta = -1;
-		for (String linia : opis) {
-			String n = Tekst.norm(linia);
+		for (int i = opis.size() - 1; i >= 0; i--) {
+			String n = Tekst.norm(opis.get(i));
 			Matcher slowo = SLOWO_CENA.matcher(n);
 			boolean jest = slowo.find();
 			if (!jest && !WALUTA.matcher(n).find()) continue;
@@ -97,7 +97,8 @@ public final class Parser {
 
 	/** Nick sprzedawcy albo "?". */
 	public static String sprzedawca(List<String> opis) {
-		for (String linia : opis) {
+		for (int i = opis.size() - 1; i >= 0; i--) {
+			String linia = opis.get(i);
 			String n = Tekst.norm(linia);
 			boolean przez = n.contains("wystawion") && n.contains("przez");
 			boolean slowo = n.contains("sprzedaj") || n.contains("sprzedawc") || n.contains("wlasciciel")
@@ -115,8 +116,8 @@ public final class Parser {
 	}
 
 	public static Czas wystawiono(List<String> opis, long teraz, ZoneId strefa) {
-		for (String linia : opis) {
-			String n = Tekst.norm(linia);
+		for (int i = opis.size() - 1; i >= 0; i--) {
+			String n = Tekst.norm(opis.get(i));
 			if (!n.contains("wystaw") && !n.contains("dodano") && !n.contains("data")) continue;
 			if (n.contains("przed chwila") || n.contains("teraz")) return new Czas(teraz, true);
 			if (n.contains("temu")) {
@@ -126,8 +127,8 @@ public final class Parser {
 			long d = data(n, teraz, strefa);
 			if (d > 0) return new Czas(d, false);
 		}
-		for (String linia : opis) {
-			String n = Tekst.norm(linia);
+		for (int i = opis.size() - 1; i >= 0; i--) {
+			String n = Tekst.norm(opis.get(i));
 			if (!n.contains("wygas")) continue;
 			long d = data(n, teraz, strefa);
 			if (d > teraz && d - teraz <= DOBA + 60_000) return new Czas(d - DOBA, false);

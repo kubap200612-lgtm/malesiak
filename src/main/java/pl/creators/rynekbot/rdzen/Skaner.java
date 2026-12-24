@@ -2,9 +2,12 @@ package pl.creators.rynekbot.rdzen;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -12,20 +15,46 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Steruje oknem rynku. Klika TYLKO przyciski: "Następna strona", "Poprzednia strona", sortowanie i "Filtruj według ...".
- * Przed każdym kliknięciem sprawdza nazwę przycisku, więc nie może nic kupić.
+ * Steruje oknem rynku. Ma dwa zajęcia:
+ * <ul>
+ * <li>PILNOWANIE - bez przerwy odświeża najnowsze oferty całego rynku,</li>
+ * <li>ANALIZA - od najtańszych czyta oferty obserwowanych przedmiotów; raz na jakiś czas czyta wszystkie strony.</li>
+ * </ul>
+ * Klika TYLKO przyciski: zmianę strony, sortowanie, "Filtruj według ..." i "Zrestartuj ustawienia". Przed każdym
+ * kliknięciem sprawdza nazwę przycisku, więc nie może nic kupić.
  */
 public final class Skaner {
 	private enum Stan { WOLNY, CZEKA, PAUZA }
 
-	private enum Akcja { OTWORZ, NASTEPNA, POPRZEDNIA, FILTR, SORTOWANIE }
+	private enum Akcja { OTWORZ, NASTEPNA, POPRZEDNIA, FILTR, SORTOWANIE, RESET }
+
+	/** Jedno zadanie analizy: skąd czytać i czy do samego końca. */
+	private record Zadanie(Zrodlo zrodlo, boolean calosc) {
+	}
+
+	/** Oferta, której zniknięcie zauważono na liście najnowszych i czeka na potwierdzenie. */
+	private record Podejrzana(Przedmiot p, Oferta o, String klucz, String starsza, long od) {
+	}
+
+	private record Widziana(Przedmiot p, Oferta o) {
+	}
 
 	private static final int NA_STRONIE_SZUKANIE = 36;
 	private static final int NA_STRONIE_RYNEK = 35;
 	private static final long SPOKOJ = 100;
 	private static final long SPOKOJ_PUSTE = 400;
 	private static final int MAKS_PONOWIEN = 2;
-	private static final int MAKS_STRON_SZYBKIEGO = 3;
+	/** Ile najtańszych ofert przedmiotu wystarczy do poznania ceny. */
+	static final int ILE_NAJTANSZYCH = 15;
+	/** Ile stron pełnych odczytów najwyżej w jednym cyklu, żeby nie zabierały czasu pilnowaniu. */
+	private static final int BUDZET_CALOSCI = 80;
+	private static final long KAWALEK_ANALIZY = 20_000;
+	private static final long KAWALEK_PILNOWANIA = 20_000;
+	/** Najmniejszy odstęp między odświeżeniami przy pilnowaniu. */
+	private static final long ODSTEP_PILNOWANIA = 400;
+	private static final long SESJA_PILNOWANIA = 60_000;
+	/** Oferta tańsza od rynku o co najmniej tyle trafia do dziennika jako okazja. */
+	private static final double PROG_OKAZJI = 0.85;
 	private static final Pattern ODMOWA = Pattern.compile("poczekaj|odczekaj|zbyt szybko|za szybko|wolniej|musisz czekac|nastepn\\w* komend");
 
 	private final Gra gra;
@@ -39,36 +68,42 @@ public final class Skaner {
 	private Stan stan = Stan.WOLNY;
 	private long nastepnaAkcja;
 	private int nieudaneZRzedu;
+	private int awarie;
 
-	// cykl: lista źródeł do przeczytania
-	private final Deque<Zrodlo> kolejka = new ArrayDeque<>();
+	// ----- analiza
+	private final Deque<Zadanie> kolejka = new ArrayDeque<>();
 	private final Set<String> zepsuteFiltry = new HashSet<>();
-	private final Map<String, Integer> bledyFiltrow = new LinkedHashMap<>();
-	/** Czy jakikolwiek filtr już zadziałał w tej sesji. */
+	private final Map<String, Integer> bledyFiltrow = new HashMap<>();
+	private final Map<String, Long> ostatniaCalosc = new HashMap<>();
+	private final Map<String, Integer> stronZrodla = new HashMap<>();
 	private boolean filtrDzialal;
 	private boolean bezFiltrow;
 	/** Serwer pokazuje przycisk następnej strony także na ostatniej stronie. */
 	private boolean przyciskZawsze;
 	private boolean trwaCykl;
-	private long nastepnyCykl;
 	private boolean pilny;
+	private long nastepnyCykl;
 	private long poczatekCyklu;
-	private int zrodelWCyklu;
+	private long czasAnalizy;
+	private int zadanWCyklu;
+	private int calychWCyklu;
 	private int stronWCyklu;
 	private int ofertWCyklu;
 	private int nieudanychWCyklu;
-	private long nastepnySzybki;
+	private long poczatekKawalka;
+	private boolean wAnalizie;
 
-	// komendy: serwer nie pozwala wysyłać ich jedna po drugiej
+	// ----- komendy: serwer nie pozwala wysyłać ich jedna po drugiej
 	private long ostatniaKomenda;
 	private long odstepKomend = 1_200;
 
-	// bieżące zadanie; zrodlo == null oznacza szybki skan całego rynku
+	// ----- bieżące zadanie; null = pilnowanie najnowszych
+	private Zadanie zadanie;
 	private Zrodlo zrodlo;
 	private long poczatek;
 	private long poczatekStrony;
 
-	// oczekiwanie na odpowiedź serwera
+	// ----- oczekiwanie na odpowiedź serwera
 	private Akcja akcja;
 	private long wyslano;
 	private boolean zmierzone;
@@ -84,24 +119,54 @@ public final class Skaner {
 	private long spokojOd;
 	private long zmianaOd;
 
-	// czytanie stron
+	// ----- ustawianie filtra i sortowania
+	private int klikniecFiltra;
+	private int klikniecSortowania;
+	private boolean musiKliknacFiltr;
+	private boolean resetProbowany;
+	private boolean bezSortowania;
+	private int ostatniPrzycisk;
+	private boolean odwrocPrzycisk;
+
+	// ----- czytanie stron
 	private int strona;
 	private int stron;
 	private int przeczytanych;
-	private int klikniecOpcji;
-	private int ostatniPrzycisk;
-	private boolean odwrocPrzycisk;
 	private int ofertRazem;
 	private int bezCeny;
 	private int niepelnychStron;
+	private double ostatniaCena;
+	private boolean zlaKolejnosc;
 	private Map<Przedmiot, List<Oferta>> zebrane = new LinkedHashMap<>();
-	private final Set<String> strefaSzybka = new HashSet<>();
-	private Set<String> poprzedniSzybki = Set.of();
-	private int nieudaneSortowania;
+
+	// ----- pilnowanie
+	private long pilnujDo;
+	private long pilnowanieOd;
+	private long nastepnePilnowanie;
+	private int bledyPilnowania;
+	private int odczytow;
+	private int noweNaRynku;
+	/** Nowe oferty zauważone na pierwszej stronie po samym przerzuceniu stron, bez otwierania rynku od nowa. */
+	private int noweZPrzerzucania;
+	private int noweMoje;
+	private int szybkichZnikniec;
+	private int luk;
+	private boolean stronyNieOdswiezaja;
+	/** Rynek otwieramy na nowo tylko po to, żeby odświeżyć listę - to nadal ta sama sesja. */
+	private boolean ciagDalszy;
+	private long ostatniOdczyt;
+	private int noweWPoprzedniej = -1;
+	private int odczytowWPoprzedniej;
+	private final LinkedHashSet<String> znaneKlucze = new LinkedHashSet<>();
+	private List<String> poprzedniaLista = List.of();
+	private final Map<String, Widziana> mojeNaLiscie = new HashMap<>();
+	private List<Podejrzana> podejrzane = new ArrayList<>();
 
 	public int cykli;
-	public int szybkich;
 	public long ostatniCyklMs;
+	public int odczytowRazem;
+	public int okazji;
+	public String ostatniaOkazja = "";
 
 	public Skaner(Gra gra, Konfig konfig, Dziennik dziennik, Sledzik sledzik) {
 		this.gra = gra;
@@ -128,7 +193,7 @@ public final class Skaner {
 	}
 
 	public String postep() {
-		return trwaCykl ? "Źródło " + (zrodelWCyklu - kolejka.size()) + " z " + zrodelWCyklu : "";
+		return trwaCykl ? "Analiza: " + (zadanWCyklu - kolejka.size()) + " z " + zadanWCyklu : "";
 	}
 
 	private List<Zrodlo> plan() {
@@ -150,28 +215,42 @@ public final class Skaner {
 		dziala = true;
 		stan = Stan.WOLNY;
 		kolejka.clear();
+		zadanie = null;
+		zrodlo = null;
 		trwaCykl = false;
+		pilny = false;
 		nastepnaAkcja = teraz;
 		nastepnyCykl = teraz;
-		nastepnySzybki = teraz;
+		nastepnePilnowanie = teraz;
+		pilnujDo = teraz;
+		wAnalizie = false;
 		nieudaneZRzedu = 0;
-		nieudaneSortowania = 0;
+		awarie = 0;
+		bledyPilnowania = 0;
 		zepsuteFiltry.clear();
 		bledyFiltrow.clear();
 		bezFiltrow = false;
 		filtrDzialal = false;
 		przyciskZawsze = false;
-		for (Przedmiot p : konfig.przedmioty) p.sprawdzony = p.bezFiltra = false;
-		poprzedniSzybki = Set.of();
+		stronyNieOdswiezaja = false;
+		noweWPoprzedniej = -1;
+		for (Przedmiot p : konfig.przedmioty) {
+			p.sprawdzony = p.bezFiltra = false;
+			p.ostatniSkan = 0;
+		}
+		zapomnijListe();
+		znaneKlucze.clear();
 		tempo.ping(gra.ping());
 		status = "Start";
-		dziennik.linia("START", teraz, null, "przedmiotow=" + konfig.przedmioty.size(), "co_minut=" + konfig.cyklMinuty,
-				"tempo=" + konfig.tempo, "ping=" + gra.ping());
+		dziennik.linia("START", teraz, null, "przedmiotow=" + konfig.przedmioty.size(), "ceny_co_min=" + konfig.cyklMinuty,
+				"calosc_co_min=" + konfig.caloscMinuty, "najnowsze=" + (konfig.najnowsze ? "tak" : "nie"), "tempo=" + konfig.tempo,
+				"ping=" + gra.ping());
 	}
 
 	public void stop(long teraz, String powod) {
 		if (!dziala) return;
 		boolean mojeOkno = stan != Stan.WOLNY && gra.widok() != null;
+		if (stan != Stan.WOLNY && zadanie == null) zapiszPilnowanie(teraz);
 		dziala = false;
 		stan = Stan.WOLNY;
 		status = "Zatrzymany" + (powod.isEmpty() ? "" : " (" + powod + ")");
@@ -180,14 +259,33 @@ public final class Skaner {
 		if (mojeOkno) gra.zamknij();
 	}
 
-	/** Wiadomość z czatu - szukamy tylko informacji, że komenda została odrzucona. */
+	/** Błąd w kodzie nie zatrzymuje bota od razu: zamyka okno i próbuje dalej. */
+	public void awaria(long teraz) {
+		if (++awarie >= 5) {
+			stop(teraz, "powtarzający się błąd programu");
+			return;
+		}
+		stan = Stan.WOLNY;
+		zadanie = null;
+		zrodlo = null;
+		nastepnaAkcja = teraz + 5_000;
+		status = "Błąd programu - wracam za 5 s";
+		if (gra.widok() != null) gra.zamknij();
+	}
+
+	/** Wiadomość z czatu - szukamy tylko informacji, że komenda lub kliknięcie zostały odrzucone. */
 	public void czat(String wiadomosc, long teraz) {
-		boolean poKomendzie = teraz - ostatniaKomenda < 2_000;
-		if (!dziala || !poKomendzie && (stan != Stan.CZEKA || teraz - wyslano > 1_500)) return;
+		if (!dziala || stan != Stan.CZEKA || teraz - wyslano > 2_000) return;
 		if (wiadomosc.length() > 150 || !ODMOWA.matcher(Tekst.norm(wiadomosc)).find()) return;
 		dziennik.linia("ODMOWA", teraz, null, "tresc=" + wiadomosc, "akcja=" + akcja, "odstep=" + odstepKomend);
 		if (akcja == Akcja.OTWORZ) odstepKomend = Math.min(6_000, odstepKomend + 500);
 		else tempo.zgubione();
+	}
+
+	/** Po dodaniu lub zmianie przedmiotu nie czekamy na zaplanowaną analizę. */
+	public void zmienionoPrzedmioty() {
+		nastepnyCykl = 0;
+		pilny = trwaCykl;
 	}
 
 	public void tick(long teraz) {
@@ -204,7 +302,18 @@ public final class Skaner {
 		}
 	}
 
-	// ---------- wybór zadania ----------
+	// ---------- wybór zajęcia ----------
+
+	private boolean pilnowanieDostepne(long teraz) {
+		return konfig.najnowsze && teraz >= nastepnePilnowanie;
+	}
+
+	/** Czy teraz kolej na analizę. Analiza i pilnowanie zmieniają się co kilkanaście sekund. */
+	private boolean kolejNaAnalize(long teraz) {
+		if (!trwaCykl && teraz >= nastepnyCykl) zacznijCykl(teraz);
+		if (trwaCykl && kolejka.isEmpty()) zakonczCykl(teraz);
+		return !kolejka.isEmpty() && (teraz >= pilnujDo || !pilnowanieDostepne(teraz));
+	}
 
 	private void wolny(long teraz) {
 		if (teraz < nastepnaAkcja) return;
@@ -217,17 +326,17 @@ public final class Skaner {
 			status = "Czekam, aż zamkniesz okno";
 			return;
 		}
-		if (!trwaCykl && teraz >= nastepnyCykl) zacznijCykl(teraz);
-		if (trwaCykl && kolejka.isEmpty()) zakonczCykl(teraz);
-		boolean szybki = !trwaCykl && konfig.szybkiSkan && nastepnySzybki <= teraz;
-		if (!trwaCykl && !szybki) {
-			status = "Następny skan za " + Math.max(0, (nastepnyCykl - teraz + 999) / 1000) + " s";
+		boolean analiza = kolejNaAnalize(teraz);
+		if (!analiza && !pilnowanieDostepne(teraz)) {
+			status = "Następna analiza za " + Math.max(0, (nastepnyCykl - teraz + 999) / 1000) + " s";
 			return;
 		}
 		if (teraz - ostatniaKomenda < odstepKomend) return;
-		zrodlo = szybki ? null : kolejka.poll();
-		zacznijZrodlo(teraz);
-		status = opisZadania();
+		if (analiza) {
+			zacznij(kolejka.poll(), teraz, false);
+		} else {
+			zacznij(null, teraz, false);
+		}
 		ponowien = 0;
 		otworz(teraz);
 	}
@@ -240,52 +349,101 @@ public final class Skaner {
 		oczekuj(Akcja.OTWORZ, teraz);
 	}
 
+	/** @param wTymOknie true, gdy filtr zmieniamy w już otwartym oknie rynku */
+	private void zacznij(Zadanie z, long teraz, boolean wTymOknie) {
+		zadanie = z;
+		zrodlo = z == null ? null : z.zrodlo();
+		poczatek = teraz;
+		poczatekStrony = teraz;
+		strona = 0;
+		stron = 0;
+		przeczytanych = 0;
+		klikniecFiltra = 0;
+		klikniecSortowania = 0;
+		musiKliknacFiltr = wTymOknie;
+		resetProbowany = false;
+		bezSortowania = false;
+		odwrocPrzycisk = false;
+		ofertRazem = 0;
+		bezCeny = 0;
+		niepelnychStron = 0;
+		ostatniaCena = 0;
+		zlaKolejnosc = false;
+		zebrane = new LinkedHashMap<>();
+		if (z != null && !wAnalizie) poczatekKawalka = teraz;
+		wAnalizie = z != null;
+		if (z == null && teraz - ostatniOdczyt > 10_000) zapomnijListe();
+		if (z == null && !ciagDalszy) {
+			pilnowanieOd = teraz;
+			odczytow = 0;
+			noweNaRynku = 0;
+			noweZPrzerzucania = 0;
+			noweMoje = 0;
+			szybkichZnikniec = 0;
+			luk = 0;
+		}
+		ciagDalszy = false;
+		status = opisZadania();
+	}
+
 	private String opisZadania() {
-		return zrodlo == null ? "Szybki skan rynku" : "Skanuję: " + zrodlo.opis();
+		if (zadanie == null) return "Pilnuję najnowszych ofert";
+		return (zadanie.calosc() ? "Czytam wszystko: " : "Sprawdzam ceny: ") + zrodlo.opis();
 	}
 
 	private void zacznijCykl(long teraz) {
 		trwaCykl = true;
 		poczatekCyklu = teraz;
+		czasAnalizy = 0;
 		stronWCyklu = 0;
 		ofertWCyklu = 0;
 		nieudanychWCyklu = 0;
-		kolejka.clear();
-		kolejka.addAll(plan());
-		zrodelWCyklu = kolejka.size();
 		tempo.nowyCykl();
+		kolejka.clear();
+		kolejka.addAll(rozdziel(plan(), teraz));
+		zadanWCyklu = kolejka.size();
+	}
+
+	/** Pełne odczyty rozkładamy na kilka cykli, zaczynając od najdawniej czytanych źródeł. */
+	private List<Zadanie> rozdziel(List<Zrodlo> plan, long teraz) {
+		List<Zrodlo> zalegle = new ArrayList<>(plan);
+		zalegle.removeIf(z -> teraz - ostatniaCalosc.getOrDefault(z.klucz(), 0L) < konfig.caloscMinuty * 60_000L);
+		zalegle.sort((a, b) -> Long.compare(ostatniaCalosc.getOrDefault(a.klucz(), 0L), ostatniaCalosc.getOrDefault(b.klucz(), 0L)));
+		Set<String> cale = new HashSet<>();
+		int budzet = BUDZET_CALOSCI;
+		for (Zrodlo z : zalegle) {
+			int koszt = stronZrodla.getOrDefault(z.klucz(), 10);
+			if (!cale.isEmpty() && koszt > budzet) continue;
+			cale.add(z.klucz());
+			budzet -= koszt;
+		}
+		calychWCyklu = cale.size();
+		List<Zadanie> wynik = new ArrayList<>();
+		for (Zrodlo z : plan) wynik.add(new Zadanie(z, cale.contains(z.klucz())));
+		return wynik;
 	}
 
 	private void zakonczCykl(long teraz) {
 		trwaCykl = false;
 		cykli++;
 		ostatniCyklMs = teraz - poczatekCyklu;
-		nastepnyCykl = pilny ? teraz : Math.max(teraz + 3_000, poczatekCyklu + konfig.cyklMinuty * 60_000L);
+		nastepnyCykl = pilny ? teraz : Math.max(teraz + 1_000, poczatekCyklu + konfig.cyklMinuty * 60_000L);
 		pilny = false;
-		dziennik.linia("CYKL", teraz, null, "zrodel=" + zrodelWCyklu, "nieudanych=" + nieudanychWCyklu, "stron=" + stronWCyklu,
-				"ofert=" + ofertWCyklu, "ms=" + ostatniCyklMs, "ping=" + gra.ping(), "odpowiedz_ms=" + tempo.odpowiedzMs(),
-				"przerwa_ms=" + tempo.przerwa(konfig.tempo), "strona_ms=" + tempo.naStroneMs());
+		StringBuilder pominiete = new StringBuilder();
+		for (Przedmiot p : konfig.przedmioty) {
+			if (p.ostatniSkan < poczatekCyklu) pominiete.append(pominiete.isEmpty() ? "" : ", ").append(p.pelnaNazwa());
+		}
+		dziennik.linia("CYKL", teraz, null, "zrodel=" + zadanWCyklu, "calych=" + calychWCyklu, "nieudanych=" + nieudanychWCyklu,
+				"stron=" + stronWCyklu, "ofert=" + ofertWCyklu, "ms=" + ostatniCyklMs, "analiza_ms=" + czasAnalizy, "ping=" + gra.ping(),
+				"odpowiedz_ms=" + tempo.odpowiedzMs(), "przerwa_ms=" + tempo.przerwa(konfig.tempo), "strona_ms=" + tempo.naStroneMs(),
+				"sprawdzone=" + sprawdzonych() + "/" + konfig.przedmioty.size(), pominiete.isEmpty() ? "" : "pominiete=" + pominiete);
 	}
 
-	/** Po dodaniu lub zmianie przedmiotu nie czekamy na zaplanowany cykl. */
-	public void zmienionoPrzedmioty() {
-		nastepnyCykl = 0;
-		pilny = trwaCykl;
-	}
-
-	private void zacznijZrodlo(long teraz) {
-		poczatek = teraz;
-		poczatekStrony = teraz;
-		strona = 0;
-		stron = 0;
-		przeczytanych = 0;
-		klikniecOpcji = 0;
-		odwrocPrzycisk = false;
-		ofertRazem = 0;
-		bezCeny = 0;
-		niepelnychStron = 0;
-		zebrane = new LinkedHashMap<>();
-		strefaSzybka.clear();
+	/** Ile przedmiotów bot już sprawdził od włączenia. */
+	public int sprawdzonych() {
+		int n = 0;
+		for (Przedmiot p : konfig.przedmioty) if (p.ostatniSkan > 0) n++;
+		return n;
 	}
 
 	// ---------- czekanie na odpowiedź ----------
@@ -300,34 +458,39 @@ public final class Skaner {
 		zmianaOd = 0;
 	}
 
+	private static boolean ustawiajaca(Akcja a) {
+		return a != Akcja.NASTEPNA && a != Akcja.POPRZEDNIA;
+	}
+
 	private void czeka(long teraz) {
 		Widok w = gra.widok();
 		if (w == null) {
-			if (akcja != Akcja.OTWORZ || zmierzone) {
-				if (sprawdzZamkniecie(teraz)) return;
-			}
+			if ((akcja != Akcja.OTWORZ || zmierzone) && sprawdzZamkniecie(teraz)) return;
 			if (teraz - wyslano > Math.max(tempo.limit(), akcja == Akcja.OTWORZ ? 2_500 : 0)) brakOdpowiedzi(null, teraz);
 			return;
 		}
 		zamknieteOd = 0;
 		int[] nr = numer(w);
-		if (!odpowiedzial(w, nr)) {
-			if (teraz - wyslano > tempo.limit()) brakOdpowiedzi(w, teraz);
-			return;
-		}
 		if (!zmierzone) {
+			if (!odpowiedzial(w, nr)) {
+				if (teraz - wyslano > tempo.limit()) brakOdpowiedzi(w, teraz);
+				return;
+			}
 			zmierzone = true;
-			if ((akcja == Akcja.FILTR || akcja == Akcja.SORTOWANIE) && w.syncId() == przedSync) {
+			tempo.odpowiedz(teraz - wyslano);
+			if (akcja == Akcja.OTWORZ && ponowien == 0) odstepKomend = Math.max(1_200, odstepKomend - 20);
+			if (ustawiajaca(akcja) && w.syncId() == przedSync) {
 				staryTytul = w.syncId();
 				nr = null;
 			}
-			tempo.odpowiedz(teraz - wyslano);
-			if (akcja == Akcja.OTWORZ && ponowien == 0) odstepKomend = Math.max(1_200, odstepKomend - 20);
 		}
-		if ((akcja == Akcja.FILTR || akcja == Akcja.SORTOWANIE) && !opcjaUstawiona(w)) {
-			// po drodze do właściwej opcji nie trzeba czekać na oferty
-			ustawOpcje(w, teraz);
-			return;
+		if (ustawiajaca(akcja)) {
+			// po drodze do właściwego filtra i sortowania nie trzeba czekać na oferty
+			Akcja brakuje = coUstawic(w);
+			if (brakuje != null) {
+				ustaw(w, brakuje, teraz);
+				return;
+			}
 		}
 		if (gotowa(w, nr, teraz)) strona(w, nr, teraz);
 	}
@@ -339,12 +502,13 @@ public final class Skaner {
 
 	private boolean odpowiedzial(Widok w, int[] nr) {
 		return switch (akcja) {
-			case OTWORZ -> w.syncId() != przedSync && (nr != null || znajdz(w, Akcja.SORTOWANIE) != null);
+			case OTWORZ -> w.syncId() != przedSync && znajdz(w, Akcja.SORTOWANIE) != null;
 			case NASTEPNA, POPRZEDNIA -> nr != null && przedStrona > 0 ? nr[0] != przedStrona : !odcisk(w).equals(przedOferty);
 			case FILTR, SORTOWANIE -> {
 				Pozycja p = znajdz(w, akcja);
 				yield p != null && !stanPrzycisku(p).equals(przedOpcje);
 			}
+			case RESET -> znajdz(w, Akcja.SORTOWANIE) != null && !filtrWlaczony(w);
 		};
 	}
 
@@ -353,15 +517,15 @@ public final class Skaner {
 		if (zmianaOd == 0) zmianaOd = teraz;
 		int ofert = 0;
 		for (Pozycja p : w.pozycje()) if (toOferta(w, p)) ofert++;
-		boolean poZmianieOpcji = akcja == Akcja.FILTR || akcja == Akcja.SORTOWANIE;
-		if (!poZmianieOpcji && nr != null && nr[0] < nr[1] && ofert >= naStronie()) return true;
+		boolean zmianaOpcji = ustawiajaca(akcja) && akcja != Akcja.OTWORZ;
+		if (!zmianaOpcji && nr != null && nr[0] < nr[1] && ofert >= naStronie()) return true;
 		String oferty = odcisk(w);
 		if (!oferty.equals(ostatniOdcisk)) {
 			ostatniOdcisk = oferty;
 			spokojOd = teraz;
 		}
-		// po kliknięciu filtra przez chwilę mogą być jeszcze stare oferty
-		if (poZmianieOpcji && oferty.equals(przedOferty) && teraz - zmianaOd < 600) return false;
+		// po kliknięciu filtra lub sortowania przez chwilę mogą być jeszcze stare oferty
+		if (zmianaOpcji && oferty.equals(przedOferty) && teraz - zmianaOd < 600) return false;
 		boolean podejrzana = nr != null && nr[0] < nr[1] && ofert < naStronie();
 		long spokoj = ofert == 0 ? SPOKOJ_PUSTE : podejrzana ? 3 * SPOKOJ : SPOKOJ;
 		return teraz - spokojOd >= spokoj || teraz - zmianaOd > 2_500;
@@ -372,35 +536,50 @@ public final class Skaner {
 	}
 
 	private void brakOdpowiedzi(Widok w, long teraz) {
-		if (akcja == Akcja.OTWORZ && teraz - ostatniaKomenda < odstepKomend) return;
-		if (akcja != Akcja.OTWORZ) tempo.zgubione();
-		if (ponowien < MAKS_PONOWIEN) {
-			ponowien++;
-			if (akcja == Akcja.OTWORZ) {
-				if (w != null) {
-					nieudany(teraz, "to nie wygląda na okno rynku", w.tytul());
-					return;
-				}
+		if (akcja == Akcja.OTWORZ) {
+			if (teraz - ostatniaKomenda < odstepKomend) return;
+			if (w != null) {
+				nieudany(teraz, "to nie wygląda na okno rynku", w.tytul());
+			} else if (ponowien < MAKS_PONOWIEN) {
+				ponowien++;
 				odstepKomend = Math.min(6_000, odstepKomend + 300);
 				otworz(teraz);
-				return;
+			} else {
+				nieudany(teraz, "rynek się nie otworzył", "odstęp komend " + odstepKomend + " ms");
 			}
-			if (akcja == Akcja.FILTR && ponowien == MAKS_PONOWIEN) odwrocPrzycisk = !odwrocPrzycisk;
-			if (w != null && w.syncId() == przedSync) {
-				// ten sam przycisk w tym samym oknie; gra mogła go chwilowo ukryć po poprzednim kliknięciu
-				int przycisk = akcja == Akcja.FILTR && odwrocPrzycisk ? 1 - ostatniPrzycisk : ostatniPrzycisk;
-				gra.kliknij(w.syncId(), przedSlot, przycisk);
-				oczekuj(akcja, teraz);
-				return;
-			}
+			return;
 		}
-		if (akcja == Akcja.NASTEPNA && w != null && strona == stron) {
+		tempo.zgubione();
+		if (ponowien < MAKS_PONOWIEN && w != null && w.syncId() == przedSync) {
+			// ten sam przycisk w tym samym oknie; gra mogła go chwilowo ukryć po poprzednim kliknięciu
+			ponowien++;
+			if (akcja == Akcja.FILTR && ponowien == MAKS_PONOWIEN) {
+				odwrocPrzycisk = !odwrocPrzycisk;
+				ostatniPrzycisk = 1 - ostatniPrzycisk;
+			}
+			gra.kliknij(w.syncId(), przedSlot, ostatniPrzycisk);
+			oczekuj(akcja, teraz);
+			return;
+		}
+		if (akcja == Akcja.NASTEPNA && zrodlo != null && w != null && strona == stron) {
 			przyciskZawsze = true;
-			dalejPelny(w, teraz);
+			dalej(w, teraz);
+			return;
+		}
+		if (akcja == Akcja.SORTOWANIE && zrodlo != null && w != null) {
+			// bez sortowania też się da, tylko trzeba przeczytać wszystkie strony
+			dziennik.blad(teraz, null, "sortowanie nie zareagowało", zrodlo.opis());
+			bezSortowania = true;
+			zmierzone = true;
+			zmianaOd = 0;
+			return;
+		}
+		if (akcja == Akcja.RESET && w != null) {
+			zmierzone = true;
+			zmianaOd = 0;
 			return;
 		}
 		nieudany(teraz, switch (akcja) {
-			case OTWORZ -> "rynek się nie otworzył";
 			case FILTR -> "filtr nie zareagował";
 			case SORTOWANIE -> "sortowanie nie zareagowało";
 			default -> "strona się nie zmieniła";
@@ -411,7 +590,8 @@ public final class Skaner {
 	private boolean sprawdzZamkniecie(long teraz) {
 		if (zamknieteOd == 0) zamknieteOd = teraz;
 		if (teraz - zamknieteOd < 700) return false;
-		if (zrodlo != null) kolejka.addFirst(zrodlo);
+		if (zadanie != null) kolejka.addFirst(zadanie);
+		else zapiszPilnowanie(teraz);
 		stan = Stan.WOLNY;
 		nastepnaAkcja = teraz + 15_000;
 		status = "Okno zamknięte - wrócę za 15 s";
@@ -420,13 +600,13 @@ public final class Skaner {
 
 	// ---------- klikanie ----------
 
-	private void zaplanuj(Widok w, Akcja a, long teraz) {
+	private void zaplanuj(Widok w, Akcja a, long teraz, long przerwa) {
 		akcja = a;
 		stan = Stan.PAUZA;
 		zamknieteOd = 0;
 		ponowien = 0;
-		nastepnaAkcja = teraz + tempo.przerwa(konfig.tempo);
-		if (nastepnaAkcja <= teraz) klik(w, teraz);
+		nastepnaAkcja = teraz + przerwa;
+		if (przerwa <= 0) klik(w, teraz);
 	}
 
 	private void pauza(long teraz) {
@@ -435,13 +615,14 @@ public final class Skaner {
 			sprawdzZamkniecie(teraz);
 			return;
 		}
+		zamknieteOd = 0;
 		if (teraz >= nastepnaAkcja) klik(w, teraz);
 	}
 
 	private void klik(Widok w, long teraz) {
 		Pozycja cel = znajdz(w, akcja);
 		if (cel == null) {
-			nieudany(teraz, "nie widzę przycisku", akcja.name());
+			nieudany(teraz, "nie widzę przycisku", akcja.name() + ", strona " + strona + "/" + stron);
 			return;
 		}
 		int[] nr = numer(w);
@@ -469,6 +650,7 @@ public final class Skaner {
 				case NASTEPNA -> n.contains("nastepna strona");
 				case POPRZEDNIA -> n.contains("poprzednia strona");
 				case SORTOWANIE -> n.contains("sortowanie");
+				case RESET -> n.contains("zrestartuj ustawienia");
 				case FILTR -> zrodlo != null && zrodlo.toFiltr() && n.contains("filtruj") && zawieraSlowo(n, zrodlo.kategoria);
 				case OTWORZ -> false;
 			};
@@ -513,22 +695,40 @@ public final class Skaner {
 		return wynik;
 	}
 
-	private String celOpcji() {
-		return akcja == Akcja.SORTOWANIE ? "najnowsz" : zrodlo.opcja;
+	private static String wybrana(Pozycja p) {
+		String w = null;
+		for (Map.Entry<String, Boolean> e : opcje(p).entrySet()) {
+			if (!e.getValue()) continue;
+			if (w != null) return null;
+			w = e.getKey();
+		}
+		return w;
 	}
 
-	private boolean opcjaUstawiona(Widok w) {
-		Pozycja p = znajdz(w, akcja);
-		if (p == null) return false;
-		String wybrana = null;
-		int ile = 0;
-		for (Map.Entry<String, Boolean> e : opcje(p).entrySet()) {
-			if (e.getValue()) {
-				wybrana = e.getKey();
-				ile++;
-			}
+	/** Czy któryś filtr kategorii jest włączony (przy pilnowaniu mają być wszystkie oferty). */
+	private static boolean filtrWlaczony(Widok w) {
+		for (Pozycja p : w.pozycje()) {
+			if (!dolnyRzad(w, p) && p.slot() % 9 == 0 && Tekst.norm(p.nazwa()).contains("filtruj") && wybrana(p) != null) return true;
 		}
-		return ile == 1 && wybrana.startsWith(celOpcji());
+		return false;
+	}
+
+	private String cel(Akcja a) {
+		return a == Akcja.FILTR ? zrodlo.opcja : zadanie == null ? "najnowsz" : "najnizsz";
+	}
+
+	/** Co jeszcze trzeba przełączyć, zanim zaczniemy czytać: najpierw filtr, potem sortowanie. */
+	private Akcja coUstawic(Widok w) {
+		if (zadanie == null && !resetProbowany && filtrWlaczony(w)) return Akcja.RESET;
+		if (zrodlo != null && zrodlo.toFiltr() && (musiKliknacFiltr || !ustawiona(w, Akcja.FILTR))) return Akcja.FILTR;
+		if (!bezSortowania && !ustawiona(w, Akcja.SORTOWANIE)) return Akcja.SORTOWANIE;
+		return null;
+	}
+
+	private boolean ustawiona(Widok w, Akcja a) {
+		Pozycja p = znajdz(w, a);
+		String jest = p == null ? null : wybrana(p);
+		return jest != null && jest.startsWith(cel(a));
 	}
 
 	private static int przyciskZOpisu(Pozycja p) {
@@ -541,23 +741,44 @@ public final class Skaner {
 		return 0;
 	}
 
-	private void ustawOpcje(Widok w, long teraz) {
-		Pozycja p = znajdz(w, akcja);
+	private void ustaw(Widok w, Akcja a, long teraz) {
+		Pozycja p = znajdz(w, a);
+		if (a == Akcja.RESET) {
+			resetProbowany = true;
+			if (p == null) {
+				dziennik.blad(teraz, null, "przy pilnowaniu włączony jest filtr i nie widzę resetu", w.tytul());
+				return; // w następnym ticku pominiemy reset
+			}
+			zaplanuj(w, a, teraz, tempo.przerwa(konfig.tempo));
+			return;
+		}
 		if (p == null) {
-			nieudany(teraz, "nie widzę przycisku", akcja + " " + (zrodlo == null ? "" : zrodlo.opis()));
+			akcja = a;
+			nieudany(teraz, "nie widzę przycisku", a + " " + opisZadania());
 			return;
 		}
 		Map<String, Boolean> lista = opcje(p);
-		dziennik.probka(teraz, "opcje " + Tekst.norm(p.nazwa()) + " " + lista.entrySet().stream().filter(Map.Entry::getValue)
-				.map(Map.Entry::getKey).toList(), p);
-		boolean jest = lista.keySet().stream().anyMatch(o -> o.startsWith(celOpcji()));
-		if (!jest || klikniecOpcji >= lista.size() + 3) {
-			nieudany(teraz, jest ? "nie udało się ustawić opcji" : "nie ma takiej opcji", celOpcji() + " w " + lista);
+		dziennik.probka(teraz, "opcje " + Tekst.norm(p.nazwa()) + " [" + wybrana(p) + "]", p);
+		boolean jest = lista.keySet().stream().anyMatch(o -> o.startsWith(cel(a)));
+		int klikniec = a == Akcja.FILTR ? klikniecFiltra : klikniecSortowania;
+		if (!jest || klikniec >= lista.size() + 3) {
+			if (a == Akcja.SORTOWANIE && zadanie != null) {
+				dziennik.blad(teraz, null, "nie udało się ustawić sortowania od najtańszych", lista.toString());
+				bezSortowania = true;
+				return;
+			}
+			akcja = a;
+			nieudany(teraz, jest ? "nie udało się ustawić opcji" : "nie ma takiej opcji", cel(a) + " w " + lista);
 			return;
 		}
-		klikniecOpcji++;
-		status = zrodlo == null ? "Szybki skan: ustawiam sortowanie" : "Ustawiam: " + zrodlo.opis();
-		zaplanuj(w, akcja, teraz);
+		if (a == Akcja.FILTR) {
+			klikniecFiltra++;
+			musiKliknacFiltr = false;
+		} else {
+			klikniecSortowania++;
+		}
+		status = opisZadania() + " - ustawiam " + (a == Akcja.FILTR ? "filtr" : "sortowanie");
+		zaplanuj(w, a, teraz, tempo.przerwa(konfig.tempo));
 	}
 
 	// ---------- czytanie strony ----------
@@ -579,125 +800,160 @@ public final class Skaner {
 	}
 
 	private Oferta oferta(Pozycja p, long teraz) {
-		double cena = Parser.cena(p.opis(), p.ilosc());
+		double cena = p.opis().isEmpty() ? -1 : Parser.cena(p.opis(), p.ilosc());
 		if (cena < 0) return null;
 		String nick = Parser.sprzedawca(p.opis());
 		Parser.Czas c = Parser.wystawiono(p.opis(), teraz, dziennik.strefa());
+		long reszta = c.wzgledny() ? Math.max(1_000, (c.ms() + Parser.DOBA - teraz + 500) / 1000 * 1000) : 0;
 		StringBuilder cechy = new StringBuilder();
 		for (String l : p.opis()) {
 			String s = Tekst.czysty(l);
 			if (s.contains("Wystawi")) break;
 			if (s.matches(".*\\d+ ?%.*") && s.length() < 60) cechy.append(cechy.isEmpty() ? "" : " + ").append(Dziennik.pole(s));
 		}
-		return new Oferta(nick, p.ilosc(), cena, c.ms(), c.wzgledny() ? Math.max(1_000, (c.ms() + Parser.DOBA - teraz + 500) / 1000 * 1000) : 0, p.zaklecia(), cechy.toString(), nick.equalsIgnoreCase(gra.mojNick()));
+		return new Oferta(nick, p.ilosc(), cena, c.ms(), reszta, p.zaklecia(), cechy.toString(), nick.equalsIgnoreCase(gra.mojNick()));
+	}
+
+	/** Dopisuje ofertę do obserwowanych przedmiotów, do których pasuje. */
+	private void dopasuj(Pozycja p, Oferta o, long teraz) {
+		for (Przedmiot x : konfig.przedmioty) {
+			if (!x.pasuje(p)) continue;
+			String opis = String.join(" | ", p.opis());
+			if (o == null) {
+				bezCeny++;
+				dziennik.blad(teraz, x, "nie odczytano ceny", p.nazwa() + " | " + opis);
+				continue;
+			}
+			if (x.podpiszZ(p)) dziennik.linia("PODPIS", teraz, x);
+			dziennik.probka(teraz, "oferta " + x.klucz, p);
+			if (o.nick().equals("?")) dziennik.blad(teraz, x, "nie odczytano nicku", opis);
+			if (o.wystawiono() == 0) dziennik.blad(teraz, x, "nie odczytano czasu wystawienia", opis);
+			else if (o.wystawiono() > teraz + 5 * 60_000) dziennik.blad(teraz, x, "czas wystawienia z przyszłości (inna strefa czasowa?)", opis);
+			x.maksIlosc = Math.max(x.maksIlosc, o.ilosc());
+			zebrane.computeIfAbsent(x, k -> new ArrayList<>()).add(o);
+		}
 	}
 
 	private void strona(Widok w, int[] nr, long teraz) {
-		if (akcja == Akcja.OTWORZ && zrodlo != null && zrodlo.toFiltr()) {
-			akcja = Akcja.FILTR;
-			if (!opcjaUstawiona(w)) {
-				ustawOpcje(w, teraz);
-				return;
-			}
-		} else if (akcja == Akcja.OTWORZ && zrodlo == null) {
-			akcja = Akcja.SORTOWANIE;
-			if (!opcjaUstawiona(w)) {
-				ustawOpcje(w, teraz);
-				return;
-			}
+		for (Pozycja p : w.pozycje()) {
+			if (dolnyRzad(w, p)) dziennik.probka(teraz, "przycisk " + Tekst.norm(p.nazwa()), p);
+		}
+		if (zadanie == null) {
+			obejrzyj(w, nr, teraz);
+			return;
 		}
 		int oczekiwana = strona + 1;
 		int jest = nr == null ? oczekiwana : nr[0];
 		if (nr != null) stron = nr[1];
 		if (jest > oczekiwana && znajdz(w, Akcja.POPRZEDNIA) != null) {
-			zaplanuj(w, Akcja.POPRZEDNIA, teraz); // spóźniona odpowiedź i dwa kliknięcia - wracamy po pominiętą stronę
+			// spóźniona odpowiedź i dwa kliknięcia - wracamy po pominiętą stronę
+			zaplanuj(w, Akcja.POPRZEDNIA, teraz, tempo.przerwa(konfig.tempo));
 			return;
 		}
-		if (akcja == Akcja.FILTR) filtrDzialal = true;
+		if (zrodlo.toFiltr()) filtrDzialal = true;
 		strona = jest;
 		przeczytanych++;
 		if (przeczytanych > 1) tempo.strona(teraz - poczatekStrony);
 		poczatekStrony = teraz;
-		for (Pozycja p : w.pozycje()) {
-			if (dolnyRzad(w, p)) dziennik.probka(teraz, "przycisk " + Tekst.norm(p.nazwa()), p);
-		}
-		int ofert = czytajOferty(w, teraz);
-		ofertRazem += ofert;
-		if (nr != null && nr[0] < nr[1] && ofert < naStronie()) niepelnychStron++;
-		if (zrodlo == null) dalejSzybki(w, teraz);
-		else dalejPelny(w, teraz);
-	}
-
-	private int czytajOferty(Widok w, long teraz) {
 		int ofert = 0;
-		for (Pozycja p : w.pozycje()) {
-			if (dolnyRzad(w, p)) continue;
-			Oferta o = p.opis().isEmpty() ? null : oferta(p, teraz);
+		for (Pozycja p : wKolejnosci(w)) {
+			Oferta o = oferta(p, teraz);
 			if (o != null) {
 				ofert++;
-				if (zrodlo == null) strefaSzybka.add(p.id() + "|" + p.styl() + "|" + o.grupa() + "|" + (o.wzgledny() ? 0 : o.wystawiono()));
+				// strona mogła się przesunąć o jedną ofertę, dlatego porównujemy z małym zapasem
+				if (o.cena() < ostatniaCena * 0.98 - 1) zlaKolejnosc = true;
+				ostatniaCena = Math.max(ostatniaCena, o.cena());
 			}
-			for (Przedmiot x : konfig.przedmioty) {
-				if (!x.pasuje(p)) continue;
-				if (o == null) {
-					bezCeny++;
-					dziennik.blad(teraz, x, "nie odczytano ceny", p.nazwa() + " | " + String.join(" | ", p.opis()));
-					continue;
-				}
-				if (x.podpiszZ(p)) dziennik.linia("PODPIS", teraz, x);
-				String opis = String.join(" | ", p.opis());
-				dziennik.probka(teraz, "oferta " + x.klucz, p);
-				if (o.nick().equals("?")) dziennik.blad(teraz, x, "nie odczytano nicku", opis);
-				if (o.wystawiono() == 0) dziennik.blad(teraz, x, "nie odczytano czasu wystawienia", opis);
-				else if (o.wystawiono() > teraz + 5 * 60_000) dziennik.blad(teraz, x, "czas wystawienia z przyszłości (inna strefa czasowa?)", opis);
-				zebrane.computeIfAbsent(x, k -> new ArrayList<>()).add(o);
-			}
+			dopasuj(p, o, teraz);
 		}
-		return ofert;
+		ofertRazem += ofert;
+		if (nr != null && nr[0] < nr[1] && ofert < naStronie()) niepelnychStron++;
+		dalej(w, teraz);
 	}
 
-	private void dalejPelny(Widok w, long teraz) {
+	private static List<Pozycja> wKolejnosci(Widok w) {
+		List<Pozycja> l = new ArrayList<>();
+		for (Pozycja p : w.pozycje()) if (!dolnyRzad(w, p)) l.add(p);
+		l.sort((a, b) -> Integer.compare(a.slot(), b.slot()));
+		return l;
+	}
+
+	private boolean posortowane() {
+		return !bezSortowania && !zlaKolejnosc;
+	}
+
+	private void dalej(Widok w, long teraz) {
 		status = opisZadania() + " (" + strona + "/" + (stron > 0 ? stron : "?") + ")";
 		// tytuł okna bywa nieaktualny po zmianie filtra, więc liczy się też sam przycisk
-		if (stron > strona || !przyciskZawsze && znajdz(w, Akcja.NASTEPNA) != null) {
-			if (strona >= konfig.maksStron) {
-				dziennik.blad(teraz, null, "za dużo stron, skan niepełny", zrodlo.opis() + " " + strona + "/" + stron);
-				koniecZrodla(w, teraz, false);
-			} else {
-				zaplanuj(w, Akcja.NASTEPNA, teraz);
-			}
-			return;
+		boolean sa = stron > strona || !przyciskZawsze && znajdz(w, Akcja.NASTEPNA) != null;
+		if (sa && !zadanie.calosc() && posortowane() && dosc()) {
+			koniecZadania(w, teraz, ostatniaCena, false);
+		} else if (sa && strona >= konfig.maksStron) {
+			dziennik.blad(teraz, null, "za dużo stron, skan niepełny", zrodlo.opis() + " " + strona + "/" + stron);
+			koniecZadania(w, teraz, 0, false);
+		} else if (sa) {
+			zaplanuj(w, Akcja.NASTEPNA, teraz, tempo.przerwa(konfig.tempo));
+		} else {
+			koniecZadania(w, teraz, Double.POSITIVE_INFINITY, true);
 		}
+	}
+
+	/**
+	 * Czy znamy już najtańsze oferty wszystkich przedmiotów. Lista idzie po cenie całej oferty, więc taniej za sztukę
+	 * może być jeszcze tylko w dużym pakiecie - sprawdzamy, czy nawet największy pakiet nie wypadłby już drożej.
+	 */
+	private boolean dosc() {
+		for (Przedmiot p : zrodlo.przedmioty) {
+			if (p.widocznych >= 0 && p.widocznych < ILE_NAJTANSZYCH) continue; // rzadki - czytany w całości i pilnowany
+			List<Oferta> l = zebrane.getOrDefault(p, List.of());
+			if (l.size() < ILE_NAJTANSZYCH) return false;
+			// dopóki nie znamy największych pakietów, nie wiemy, czy dalej nie leży coś tańszego za sztukę
+			if (p.widocznych < 0 && l.stream().anyMatch(o -> o.ilosc() > 1)) return false;
+			double prog = l.stream().mapToDouble(Oferta::zaSztuke).sorted().skip(ILE_NAJTANSZYCH - 1).findFirst().orElse(0);
+			if (ostatniaCena / p.maksIlosc < prog) return false;
+		}
+		return true;
+	}
+
+	private void koniecZadania(Widok w, long teraz, double doCeny, boolean doKonca) {
 		boolean uciete = !zrodlo.toFiltr() && stron >= Zrodlo.LIMIT_STRON_SZUKANIA;
 		if (uciete) dziennik.blad(teraz, null, "serwer pokazał tylko pierwsze 2000 wyników", zrodlo.opis());
-		koniecZrodla(w, teraz, !uciete && bezCeny == 0 && niepelnychStron <= 1);
-	}
-
-	private void koniecZrodla(Widok w, long teraz, boolean pelny) {
-		zapiszZrodlo(teraz, pelny);
+		if (uciete || bezCeny > 0 || niepelnychStron > 1) doCeny = 0;
+		zapiszZadanie(teraz, doCeny);
+		if (doKonca) {
+			ostatniaCalosc.put(zrodlo.klucz(), teraz);
+			stronZrodla.put(zrodlo.klucz(), strona);
+		}
 		stronWCyklu += przeczytanych;
 		ofertWCyklu += ofertRazem;
+		czasAnalizy += teraz - poczatek;
 		nieudaneZRzedu = 0;
-		Zrodlo nastepne = kolejka.peek();
-		if (zrodlo.toFiltr() && nastepne != null && nastepne.toFiltr()) {
-			// kolejny filtr ustawiamy w tym samym oknie, bez komendy i zamykania
-			zrodlo = kolejka.poll();
-			zacznijZrodlo(teraz);
-			akcja = Akcja.FILTR;
-			ustawOpcje(w, teraz);
-			return;
-		}
-		zamknijISkoncz(teraz);
+		if (teraz - poczatekKawalka >= KAWALEK_ANALIZY) pilnujDo = teraz + KAWALEK_PILNOWANIA;
+		nastepneZajecie(w, teraz);
 	}
 
-	private void zapiszZrodlo(long teraz, boolean pelny) {
+	/** Po skończonym zadaniu: kolejny filtr ustawiamy w tym samym oknie, w innym przypadku otwieramy je na nowo. */
+	private void nastepneZajecie(Widok w, long teraz) {
+		boolean oknoRynku = zrodlo == null || zrodlo.toFiltr();
+		if (kolejNaAnalize(teraz) && oknoRynku && kolejka.peek().zrodlo().toFiltr()) {
+			zacznij(kolejka.poll(), teraz, true);
+			ustaw(w, Akcja.FILTR, teraz);
+			return;
+		}
+		stan = Stan.WOLNY;
+		nastepnaAkcja = teraz + 50;
+		gra.zamknij();
+	}
+
+	private void zapiszZadanie(long teraz, double doCeny) {
+		boolean pelny = doCeny == Double.POSITIVE_INFINITY;
 		int nowe = 0;
 		StringBuilder lista = new StringBuilder();
 		List<Przedmiot> doSprawdzenia = new ArrayList<>();
 		for (Przedmiot p : zrodlo.przedmioty) {
 			if (!konfig.przedmioty.contains(p)) continue; // usunięty w trakcie skanu
 			List<Oferta> jego = zebrane.getOrDefault(p, List.of());
-			nowe += sledzik.skan(p, jego, teraz, pelny, "pelny");
+			nowe += sledzik.skan(p, jego, teraz, doCeny, "").size();
 			lista.append(lista.isEmpty() ? "" : ",").append(p.klucz).append(':').append(jego.size());
 			if (pelny && jego.isEmpty() && zrodlo.toFiltr() && !p.sprawdzony) {
 				// może przedmiot leży w innej kategorii - raz sprawdzamy wyszukiwarką
@@ -708,89 +964,192 @@ public final class Skaner {
 				p.bezFiltra = true;
 				dziennik.linia("BEZ_FILTRA", teraz, p, "powod=filtr go nie pokazuje, a wyszukiwarka tak");
 			}
-			if (pelny) {
-				p.ostatniSkan = teraz;
-				p.widocznych = jego.size();
+			if (doCeny > 0) p.ostatniSkan = teraz;
+			if (pelny) p.widocznych = jego.size();
+			if (doCeny > 0 && (pelny || !jego.isEmpty())) {
 				p.najtaniejZaSztuke = jego.stream().mapToDouble(Oferta::zaSztuke).min().orElse(0);
 			}
 		}
 		for (Zrodlo z : Zrodlo.planSzukania(doSprawdzenia)) {
-			kolejka.addLast(z);
-			zrodelWCyklu++;
+			kolejka.addLast(new Zadanie(z, true));
+			zadanWCyklu++;
 		}
 		// inne obserwowane przedmioty, które trafiły się po drodze
 		for (Map.Entry<Przedmiot, List<Oferta>> e : zebrane.entrySet()) {
-			if (!zrodlo.przedmioty.contains(e.getKey())) nowe += sledzik.skan(e.getKey(), e.getValue(), teraz, false, "pelny");
+			if (!zrodlo.przedmioty.contains(e.getKey())) nowe += sledzik.skan(e.getKey(), e.getValue(), teraz, 0, "").size();
 		}
-		dziennik.linia("SKAN", teraz, null, "zrodlo=" + zrodlo.klucz(), "strony=" + strona + "/" + stron, "pelny=" + (pelny ? "tak" : "nie"),
+		dziennik.linia("SKAN", teraz, null, "zrodlo=" + zrodlo.klucz(), "strony=" + strona + "/" + stron,
+				"pelny=" + (pelny ? "tak" : doCeny > 0 ? "do_ceny" : "nie"), pelny || doCeny <= 0 ? "" : "do=" + Tekst.liczba(doCeny),
 				"wszystkich=" + ofertRazem, "nowych=" + nowe, niepelnychStron > 0 ? "niepelnych_stron=" + niepelnychStron : "",
-				"ms=" + (teraz - poczatek), "przedmioty=" + lista);
+				posortowane() ? "" : "bez_sortowania=tak", "ms=" + (teraz - poczatek), "przedmioty=" + lista);
 	}
 
-	// ---------- szybki skan ----------
+	// ---------- pilnowanie najnowszych ofert ----------
 
-	private void dalejSzybki(Widok w, long teraz) {
-		boolean pierwszy = poprzedniSzybki.isEmpty();
-		boolean wspolne = strefaSzybka.stream().anyMatch(poprzedniSzybki::contains);
-		if (!pierwszy && !wspolne && strona < MAKS_STRON_SZYBKIEGO && strona < stron) {
-			zaplanuj(w, Akcja.NASTEPNA, teraz);
+	private void zapomnijListe() {
+		poprzedniaLista = List.of();
+		mojeNaLiscie.clear();
+		podejrzane = new ArrayList<>();
+	}
+
+	private void obejrzyj(Widok w, int[] nr, long teraz) {
+		int str = nr == null ? 1 : nr[0];
+		stron = nr == null ? 0 : nr[1];
+		odczytow++;
+		odczytowRazem++;
+		bledyPilnowania = 0;
+		nieudaneZRzedu = 0;
+		zebrane = new LinkedHashMap<>();
+		List<String> lista = new ArrayList<>();
+		Map<String, Widziana> moje = new HashMap<>();
+		boolean wspolne = false;
+		int nowe = 0;
+		int dawneNowe = 0;
+		boolean pierwszyOdczyt = znaneKlucze.isEmpty();
+		for (Pozycja p : wKolejnosci(w)) {
+			Oferta o = oferta(p, teraz);
+			if (o != null) {
+				String k = p.id() + "|" + p.styl() + "|" + o.grupa();
+				lista.add(k);
+				String zCzasem = k + "|" + (o.wzgledny() ? 0 : o.wystawiono());
+				if (znaneKlucze.add(zCzasem)) {
+					nowe++;
+					if (!o.wzgledny() && o.wystawiono() > 0 && o.wystawiono() < ostatniOdczyt - 5_000) dawneNowe++;
+				} else {
+					wspolne = true;
+				}
+				for (Przedmiot x : konfig.przedmioty) if (x.pasuje(p)) moje.put(k, new Widziana(x, o));
+			}
+			dopasuj(p, o, teraz);
+		}
+		while (znaneKlucze.size() > 1_500) znaneKlucze.remove(znaneKlucze.iterator().next());
+
+		if (odczytow == 1) {
+			// po otwarciu na nowo sprawdzamy, czy samo przerzucanie stron pokazywało świeże oferty
+			if (noweWPoprzedniej == 0 && odczytowWPoprzedniej >= 20 && dawneNowe >= 2 && !stronyNieOdswiezaja) {
+				stronyNieOdswiezaja = true;
+				dziennik.linia("PILNOWANIE_TRYB", teraz, null, "powod=przerzucanie stron nie odswieza listy, otwieram rynek od nowa");
+			}
+			if (!pierwszyOdczyt && !wspolne && !lista.isEmpty()) luk++;
+		}
+		if (!pierwszyOdczyt) noweNaRynku += nowe;
+		if (odczytow > 1 && str == 1) noweZPrzerzucania += nowe;
+		for (Map.Entry<Przedmiot, List<Oferta>> e : zebrane.entrySet()) {
+			for (Oferta o : sledzik.skan(e.getKey(), e.getValue(), teraz, 0, "najnowsze")) {
+				noweMoje++;
+				sprawdzOkazje(e.getKey(), o, teraz);
+			}
+		}
+		if (str == 1) sprawdzZnikniecia(lista, moje, teraz);
+		ostatniOdczyt = teraz;
+		status = opisZadania() + " (" + odczytow + " odczytów, " + noweNaRynku + " nowych)";
+
+		if (teraz - pilnowanieOd >= SESJA_PILNOWANIA || kolejNaAnalize(teraz)) {
+			noweWPoprzedniej = noweZPrzerzucania;
+			odczytowWPoprzedniej = odczytow;
+			zapiszPilnowanie(teraz);
+			nastepneZajecie(w, teraz);
 			return;
 		}
-		int nowychNaRynku = 0;
-		for (String k : strefaSzybka) if (!poprzedniSzybki.contains(k)) nowychNaRynku++;
-		int nowe = 0;
-		for (Map.Entry<Przedmiot, List<Oferta>> e : zebrane.entrySet()) nowe += sledzik.skan(e.getKey(), e.getValue(), teraz, false, "szybki");
-		dziennik.linia("SZYBKI", teraz, null, "stron=" + przeczytanych, "ofert=" + ofertRazem,
-				"nowych_na_rynku=" + (pierwszy ? "?" : nowychNaRynku), "nowych_moich=" + nowe,
-				"ciaglosc=" + (pierwszy ? "?" : wspolne ? "tak" : "nie"), "ms=" + (teraz - poczatek));
-		poprzedniSzybki = new HashSet<>(strefaSzybka);
-		nastepnySzybki = poczatek + konfig.szybkiSkanSekundy * 1000L;
-		nieudaneSortowania = 0;
-		nieudaneZRzedu = 0;
-		szybkich++;
-		zamknijISkoncz(teraz);
+		if (stronyNieOdswiezaja && str == 1) {
+			ciagDalszy = true;
+			stan = Stan.WOLNY;
+			nastepnaAkcja = teraz + 50;
+			gra.zamknij();
+			return;
+		}
+		// przejście na drugą stronę i z powrotem wczytuje listę od nowa, bez komendy
+		Akcja a = str > 1 ? Akcja.POPRZEDNIA : Akcja.NASTEPNA;
+		if (znajdz(w, a) == null) {
+			zapiszPilnowanie(teraz);
+			nastepnePilnowanie = teraz + 5_000;
+			nastepneZajecie(w, teraz);
+			return;
+		}
+		zaplanuj(w, a, teraz, Math.max(ODSTEP_PILNOWANIA, tempo.przerwa(konfig.tempo)));
 	}
 
-	// ---------- koniec zadania ----------
-
-	private void zamknijISkoncz(long teraz) {
-		stan = Stan.WOLNY;
-		nastepnaAkcja = teraz + 50;
-		gra.zamknij();
+	/**
+	 * Na liście od najnowszych każda oferta stoi nad starszymi. Jeśli starsza jest nadal widoczna, a nowsza nie, to nowszą
+	 * kupiono albo wycofano. Potwierdzamy to drugim odczytem.
+	 */
+	private void sprawdzZnikniecia(List<String> lista, Map<String, Widziana> moje, long teraz) {
+		Set<String> sa = new HashSet<>(lista);
+		for (Podejrzana x : podejrzane) {
+			if (sa.contains(x.klucz()) || !sa.contains(x.starsza()) || !konfig.przedmioty.contains(x.p())) continue;
+			if (sledzik.znikla(x.p(), x.o(), x.od(), teraz)) szybkichZnikniec++;
+		}
+		podejrzane = new ArrayList<>();
+		String starsza = null;
+		for (int i = poprzedniaLista.size() - 1; i >= 0; i--) {
+			String k = poprzedniaLista.get(i);
+			if (sa.contains(k)) {
+				starsza = k;
+			} else if (starsza != null && mojeNaLiscie.containsKey(k) && Collections.frequency(poprzedniaLista, k) == 1) {
+				Widziana m = mojeNaLiscie.get(k);
+				podejrzane.add(new Podejrzana(m.p(), m.o(), k, starsza, teraz));
+			}
+		}
+		poprzedniaLista = lista;
+		mojeNaLiscie.clear();
+		mojeNaLiscie.putAll(moje);
 	}
+
+	private void sprawdzOkazje(Przedmiot p, Oferta o, long teraz) {
+		if (o.swoja() || o.wystawiono() == 0 || teraz - o.wystawiono() > 3 * 60_000L) return;
+		double rynek = sledzik.cenaRynkowa(p, o);
+		if (rynek <= 0 || o.zaSztuke() > rynek * PROG_OKAZJI) return;
+		okazji++;
+		long zysk = Math.round((0.97 * rynek / Math.max(0.01, o.zaSztuke()) - 1) * 100);
+		ostatniaOkazja = p.pelnaNazwa() + " po " + Tekst.kwota(o.zaSztuke()) + " (rynek " + Tekst.kwota(rynek) + ")";
+		dziennik.linia("OKAZJA", teraz, p, "nick=" + o.nick(), "ilosc=" + o.ilosc(), "cena=" + Tekst.liczba(o.cena()),
+				"szt=" + Tekst.liczba(o.zaSztuke()), "rynek=" + Tekst.liczba(rynek), "zysk_po_podatku_proc=" + zysk,
+				o.cechy().isEmpty() ? "" : "cechy=" + o.cechy());
+	}
+
+	private void zapiszPilnowanie(long teraz) {
+		ciagDalszy = false;
+		if (odczytow == 0) return;
+		dziennik.linia("PILNOWANIE", teraz, null, "odczytow=" + odczytow, "nowych_na_rynku=" + noweNaRynku, "nowych_moich=" + noweMoje,
+				"znikniec=" + szybkichZnikniec, "luka=" + (luk > 0 ? "tak" : "nie"), "ms=" + (teraz - pilnowanieOd));
+		odczytow = 0;
+	}
+
+	// ---------- błędy ----------
 
 	private void nieudany(long teraz, String opis, String szczegoly) {
-		dziennik.blad(teraz, null, opis, (zrodlo == null ? "szybki skan" : zrodlo.opis()) + "; " + szczegoly);
-		if (zrodlo == null) {
-			nieudaneSortowania++;
-			nastepnySzybki = teraz + (nieudaneSortowania >= 3 ? 30 * 60_000L : konfig.szybkiSkanSekundy * 1000L);
+		dziennik.blad(teraz, null, opis, opisZadania() + "; " + szczegoly);
+		if (zadanie == null) {
+			zapiszPilnowanie(teraz);
+			bledyPilnowania++;
+			nastepnePilnowanie = teraz + Math.min(300_000L, 5_000L << Math.min(6, bledyPilnowania - 1));
 		} else {
-			if (przeczytanych > 0) zapiszZrodlo(teraz, false);
 			boolean filtr = zrodlo.toFiltr() && przeczytanych == 0 && akcja == Akcja.FILTR;
+			if (przeczytanych > 0) zapiszZadanie(teraz, 0);
 			if (filtr && !filtrDzialal) {
 				// żaden filtr jeszcze nie zadziałał, więc od razu przechodzimy na wyszukiwarkę
 				if (bledyFiltrow.merge("", 1, Integer::sum) >= 2) {
 					bezFiltrow = true;
 					dziennik.linia("FILTRY_WYLACZONE", teraz, null, "powod=" + opis);
 					kolejka.clear();
-					kolejka.addAll(plan());
-					zrodelWCyklu = kolejka.size();
+					kolejka.addAll(rozdziel(plan(), teraz));
+					zadanWCyklu = kolejka.size();
 				} else {
-					kolejka.addFirst(zrodlo);
+					kolejka.addFirst(zadanie);
 				}
 			} else if (filtr && bledyFiltrow.merge(zrodlo.klucz(), 1, Integer::sum) >= 2) {
-				// filtr nie działa - te przedmioty przejmie wyszukiwarka
+				// ten filtr nie działa - te przedmioty przejmie wyszukiwarka
 				zepsuteFiltry.add(zrodlo.klucz());
 				dziennik.linia("FILTR_WYLACZONY", teraz, null, "zrodlo=" + zrodlo.klucz());
-				for (Zrodlo z : Zrodlo.planSzukania(zrodlo.przedmioty)) kolejka.addLast(z);
+				for (Zrodlo z : Zrodlo.planSzukania(zrodlo.przedmioty)) kolejka.addLast(new Zadanie(z, true));
 			} else if (filtr) {
-				kolejka.addFirst(zrodlo);
+				kolejka.addFirst(zadanie);
 			} else {
 				nieudanychWCyklu++;
 			}
+			if (!filtr) nieudaneZRzedu++;
 		}
-		if (zrodlo == null || akcja != Akcja.FILTR) nieudaneZRzedu++;
-		long czekaj = Math.min(60_000, 1_000L << Math.min(6, Math.max(0, nieudaneZRzedu - 1)));
+		long czekaj = zadanie == null ? 1_000 : Math.min(60_000, 1_000L << Math.min(6, Math.max(0, nieudaneZRzedu - 1)));
 		stan = Stan.WOLNY;
 		nastepnaAkcja = teraz + czekaj;
 		status = "Błąd: " + opis + " - czekam " + czekaj / 1000 + " s";

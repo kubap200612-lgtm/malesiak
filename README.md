@@ -1,4 +1,4 @@
-# RynekBot 0.1.1 (Minecraft 1.21.4, Fabric)
+# RynekBot 0.1.2 (Minecraft 1.21.4, Fabric)
 
 Obserwator rynku `/ah`. Zbiera dane do jednego pliku. **Ta wersja niczego nie kupuje ani nie wystawia.**
 
@@ -13,22 +13,28 @@ Obserwator rynku `/ah`. Zbiera dane do jednego pliku. **Ta wersja niczego nie ku
 - **J** - panel
 - **K** - start / stop
 
+## Co robi bot
+- **Pilnowanie:** przez większość czasu odświeża najnowsze oferty całego `/ah` i porównuje ich ceny z rynkiem.
+- **Analiza cen:** co kilka minut czyta oferty przedmiotów od najtańszych i kończy, gdy zna już najniższe ceny.
+- **Całość:** co kilkanaście minut czyta wszystkie strony, żeby policzyć popyt.
+
 ## Ustawienia w panelu (J)
-- **Pełny skan** - co ile minut sprawdzać wszystkie przedmioty.
-- **Szybki skan** - podgląd najnowszych ofert co 30 s, między pełnymi skanami.
-- **Tempo: wg pingu** - bot sam mierzy odpowiedź serwera i dobiera szybkość. Można też ustawić stałą przerwę między stronami (+0 do +500 ms).
+- **Ceny co X min**, **Całość co X min** - jak często robić analizy.
+- **Najnowsze: tak/nie** - pilnowanie najnowszych ofert.
+- **Tempo: wg pingu** - bot sam mierzy odpowiedź serwera. Można też ustawić stałą przerwę między stronami (+0 do +500 ms).
 - **Edytuj** przy przedmiocie - skąd brać oferty (filtr / wyszukiwarka), własna fraza, zgodność zaklęć, usuwanie.
 
 ## Dane
-Plik: `.minecraft/config/rynekbot/rynek-dane.txt`. Dane z wersji 0.1 są przenoszone do `rynek-dane-0.1.txt`.
+Plik: `.minecraft/config/rynekbot/rynek-dane.txt`. Plik `rynek-dane-0.1.txt` to stare dane z pierwszej wersji.
 
 | Linia | Znaczenie |
 |---|---|
 | `NOWA` | pojawiła się oferta |
-| `ZNIKLA` | oferty nie było w dwóch pełnych skanach z rzędu; `typ` to WYGASLA, MOZE_WYGASLA, PONOWNIE_WYSTAWIONA albo KUPIONA_LUB_WYCOFANA |
+| `ZNIKLA` | oferta zniknęła; `typ` to WYGASLA, MOZE_WYGASLA, PONOWNIE_WYSTAWIONA albo KUPIONA_LUB_WYCOFANA |
+| `OKAZJA` | nowa oferta co najmniej 15% poniżej rynku (tylko zapis, bez kupowania) |
 | `SKAN` | odczyt jednego filtra lub wyszukiwania |
-| `CYKL` | podsumowanie przejścia przez wszystkie przedmioty |
-| `SZYBKI` | skan najnowszych ofert całego rynku |
+| `CYKL` | podsumowanie analizy, w tym liczba sprawdzonych i pominiętych przedmiotów |
+| `PILNOWANIE` | podsumowanie sesji pilnowania najnowszych ofert |
 | `SPRZEDAZ` | wiadomość z czatu o Twojej sprzedaży |
 | `SUROWE` | dokładny opis przykładowej oferty lub przycisku |
 | `BLAD`, `ODMOWA` | czego nie udało się odczytać albo co odrzucił serwer |

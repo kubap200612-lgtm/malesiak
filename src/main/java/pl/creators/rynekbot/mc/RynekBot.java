@@ -40,7 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class RynekBot implements ClientModInitializer {
-	public static final String WERSJA = "0.1.1";
+	public static final String WERSJA = "0.1.2";
 	private static final Logger LOG = LoggerFactory.getLogger("RynekBot");
 	private static final String KATEGORIA = "key.categories.rynekbot";
 
@@ -114,7 +114,7 @@ public final class RynekBot implements ClientModInitializer {
 		} catch (RuntimeException e) {
 			LOG.error("Blad skanera", e);
 			dziennik.blad(teraz, null, "błąd programu", e + " @ " + (e.getStackTrace().length > 0 ? e.getStackTrace()[0] : "?"));
-			skaner.stop(teraz, "błąd programu");
+			skaner.awaria(teraz);
 		}
 		dziennik.tick(teraz);
 	}
@@ -198,7 +198,9 @@ public final class RynekBot implements ClientModInitializer {
 		linie.add(skaner.status());
 		if (!skaner.postep().isEmpty()) linie.add(skaner.postep());
 		linie.add(tempo());
-		if (skaner.cykli > 0) linie.add("Pełne przejścia: " + skaner.cykli + ", ostatnie " + skaner.ostatniCyklMs / 1000 + " s");
+		if (skaner.cykli > 0) linie.add("Analizy: " + skaner.cykli + ", ostatnia " + skaner.ostatniCyklMs / 1000 + " s");
+		if (skaner.okazji > 0) linie.add("Okazje: " + skaner.okazji + ", ostatnia: " + skaner.ostatniaOkazja);
+		linie.add("Sprawdzone przedmioty: " + skaner.sprawdzonych() + " z " + konfig.przedmioty.size());
 		linie.add("Oferty: " + ofert + "   Zniknęło: " + sledzik.znikniec);
 		if (dziennik.bledy > 0) linie.add("Błędy: " + dziennik.bledy + " (" + dziennik.ostatniBlad + ")");
 		linie.add(klawiszStart.getBoundKeyLocalizedText().getString() + " - zatrzymaj");

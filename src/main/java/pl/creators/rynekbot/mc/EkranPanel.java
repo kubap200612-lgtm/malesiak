@@ -22,7 +22,8 @@ import java.util.List;
 /** Główny panel: lista przedmiotów i ustawienia. */
 public final class EkranPanel extends Screen {
 	private static final int WIERSZ = 24;
-	private static final int[] MINUTY = {1, 2, 3, 5, 10, 15};
+	private static final int[] MINUTY = {1, 2, 3, 5, 10};
+	private static final int[] MINUTY_CALOSC = {10, 15, 20, 30, 60};
 	private static final int[] TEMPA = {Tempo.AUTO, 0, 50, 100, 150, 200, 300, 500};
 
 	private final RynekBot bot;
@@ -65,15 +66,20 @@ public final class EkranPanel extends Screen {
 		}
 		int pol = (szer - 8) / 3;
 		y = height - 50;
-		przycisk("Pełny skan: co " + k.cyklMinuty + " min", lewo, y, pol, () -> {
+		int cw = (szer - 12) / 4;
+		przycisk("Ceny co " + k.cyklMinuty + " min", lewo, y, cw, () -> {
 			k.cyklMinuty = nastepna(MINUTY, k.cyklMinuty);
 			zapisz();
 		});
-		przycisk("Szybki skan: " + (k.szybkiSkan ? "tak" : "nie"), lewo + pol + 4, y, pol, () -> {
-			k.szybkiSkan = !k.szybkiSkan;
+		przycisk("Całość co " + k.caloscMinuty + " min", lewo + cw + 4, y, cw, () -> {
+			k.caloscMinuty = nastepna(MINUTY_CALOSC, k.caloscMinuty);
 			zapisz();
 		});
-		przycisk(k.tempo == Tempo.AUTO ? "Tempo: wg pingu" : "Tempo: +" + k.tempo + " ms", lewo + 2 * (pol + 4), y, pol, () -> {
+		przycisk("Najnowsze: " + (k.najnowsze ? "tak" : "nie"), lewo + 2 * (cw + 4), y, cw, () -> {
+			k.najnowsze = !k.najnowsze;
+			zapisz();
+		});
+		przycisk(k.tempo == Tempo.AUTO ? "Tempo: wg pingu" : "Tempo: +" + k.tempo + " ms", lewo + 3 * (cw + 4), y, cw, () -> {
 			k.tempo = nastepna(TEMPA, k.tempo);
 			zapisz();
 		});
@@ -140,7 +146,7 @@ public final class EkranPanel extends Screen {
 			if (nr < ikony.size()) ctx.drawItem(ikony.get(nr), lewo + 3, y + 2);
 			int miejsce = szer - 58 - 28;
 			ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(p.pelnaNazwa(), miejsce), lewo + 24, y + 1, 0xFFFFFFFF);
-			boolean problem = p.widocznych == 0;
+			boolean problem = p.ostatniSkan > 0 && bot.sledzik.aktywnych(p) == 0;
 			ctx.drawTextWithShadow(textRenderer, textRenderer.trimToWidth(opis(p), miejsce), lewo + 24, y + 11,
 					problem ? 0xFFFF9B8A : 0xFFA8B0B8);
 		}
@@ -151,15 +157,10 @@ public final class EkranPanel extends Screen {
 	}
 
 	private String opis(Przedmiot p) {
-		if (p.widocznych < 0) {
-			int znane = bot.sledzik.aktywnych(p);
-			return (znane > 0 ? "Znane oferty: " + znane : "Czeka na pierwszy skan") + " - " + bot.skaner.opisZrodla(p);
-		}
-		if (p.widocznych == 0) {
-			return "Brak ofert (" + bot.skaner.opisZrodla(p) + ")";
-		}
-		return p.widocznych + " ofert, od " + Tekst.kwota(p.najtaniejZaSztuke) + "/szt., zniknęło " + p.zniklo + ", "
-				+ RynekBot.temu(p.ostatniSkan);
+		int znane = bot.sledzik.aktywnych(p);
+		if (p.ostatniSkan == 0) return (znane > 0 ? "Znane oferty: " + znane : "Czeka na pierwszy skan") + " - " + bot.skaner.opisZrodla(p);
+		if (znane == 0) return "Brak ofert, " + RynekBot.temu(p.ostatniSkan) + " (" + bot.skaner.opisZrodla(p) + ")";
+		return znane + " ofert, od " + Tekst.kwota(p.najtaniejZaSztuke) + "/szt., zniknęło " + p.zniklo + ", " + RynekBot.temu(p.ostatniSkan);
 	}
 
 	@Override
